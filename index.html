@@ -1052,7 +1052,7 @@ function ocrDecOfLine(l){   // 帳單金額皆為一位小數；尾端的「元�
   }
   return null;
 }
-function ocrIntOfLine(l){ for(const p of ocrPieces(l)){ const q=p.replace(/[元*]/g,''); const m=/^\$?(\d{1,3}(?:,\d{3})+|\d+)$/.exec(q)||/^\$?(\d{1,3},\d{3})\d$/.exec(q); if(m) return +m[1].replace(/,/g,''); } return null; }
+function ocrIntOfLine(l){ for(const p of ocrPieces(l)){ const q=p.replace(/[元*]/g,''); const m=/^\$?(\d{1,3}(?:,\d{3})+|\d+)$/.exec(q)||/^\$?(\d{1,3},\d{3})\d{1,2}$/.exec(q); if(m) return +m[1].replace(/,/g,''); } return null; }
 
 /* ---------- 規劃要「裁切再辨識」的欄位（座標為辨識影像上的像素）---------- */
 function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
