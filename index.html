@@ -1083,6 +1083,34 @@ function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
   return regions;
 }
 
+/* 流動電費計算式：各段乘數（x 後面的整數）相加 = 度數。
+   前面的段落必為各級距寬度（雙月 = 月級距 × 2），只有最後一段是餘數；因此前段可對照電價表校正，缺漏或讀錯太多就不採用。
+   夏月跨期時式子會分成兩組（各組乘數相加相同），兩組各算一次 */
+function ocrFormulaKwh(rows,tiers){
+  const none={g1:null,g2:null};
+  const widths=(tiers||[]).filter(t=>isFinite(t.max)).map(t=>Math.round((t.max-t.min)*2));
+  if(!widths.length) return none;
+  const near=(a,b)=>{ a=String(a); b=String(b); if(a===b) return true; if(a.length!==b.length) return false; let d=0; for(let i=0;i<a.length;i++) if(a[i]!==b[i]) d++; return d<=1; };
+  const termsOf=s=>{ const out=[]; const re=/[xX×]\s?(\d{1,4})(?!\d)/g; let m; while((m=re.exec(s))) out.push(+m[1]); return out; };
+  let best=[], cur=[];
+  const flush=()=>{ if(cur.length>best.length) best=cur; cur=[]; };
+  (rows||[]).forEach(r=>{ const t=termsOf(r.str); if(t.length) cur=cur.concat(t); else flush(); });
+  flush();
+  if(best.length<2) return none;
+  const w0=widths[0], groups=[]; let g=[];
+  best.forEach((t,i)=>{ if(i>0 && t===w0 && g.length>=2){ groups.push(g); g=[]; } g.push(t); });
+  groups.push(g);
+  const sum=g=>{
+    if(g.length<2 || g.length>widths.length+1) return null;
+    let total=0;
+    for(let i=0;i<g.length-1;i++){ if(i>=widths.length || !near(g[i],widths[i])) return null; total+=widths[i]; }
+    const last=g[g.length-1], cap=g.length-1<widths.length?widths[g.length-1]:Infinity;
+    if(last<1 || last>cap) return null;
+    return total+last;
+  };
+  return {g1:sum(groups[0]), g2:groups[1]?sum(groups[1]):null};
+}
+
 /* ---------- 電費帳單 ---------- */
 /* strips：{charges,kwh} 裁切欄位的辨識文字；ctx：{tiers} 電價表（用來由流動電費反推度數） */
 function parseElectricBill(raw, strips, ctx){
@@ -1116,7 +1144,7 @@ function parseElectricBill(raw, strips, ctx){
   if(per){ res.start=per[0]; res.end=per[1]; }
 
   // 經常度數：左欄「底度 40」的下一個數字（底度固定為 40，其後依序為經常度數、公共分攤戶數）
-  let kwh=null, strong=false;
+  let kwh=null, strong=false, voteBest=null;
   const kl=ocrLines(strips.kwh).map(ocrIntOfLine);
   const k40=kl.indexOf(40);
   if(k40>=0){ const n=kl.slice(k40+1).find(n=>n!==null && n>=10); if(n) kwh=n; }
@@ -1128,8 +1156,7 @@ function parseElectricBill(raw, strips, ctx){
       vs.forEach(u=>{ const us=String(u), as=String(a); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) cnt[a]++; });
     });
     const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]||(+b)-(+a))[0];
-    if(cnt[best]>=2 || kwh===null) kwh=+best;
-    if(cnt[best]>=2) strong=true;
+    voteBest=+best; if(cnt[best]>=2) strong=true;
   }
   if(kwh===null){
     const ints=tokens.map(t=>({t,n:ocrIntOf(t)})).filter(x=>x.n!==null && x.t.x0<W*0.45).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
@@ -1159,11 +1186,23 @@ function parseElectricBill(raw, strips, ctx){
   let a1=attempt(dec,totals), a2=attempt(tdec,tTotals), ex=(a1&&a1.ver)?a1:(a2&&a2.ver)?a2:(a1||a2);
   if(ex){ if(ex.adj!==undefined) res.adj=ex.adj; if(ex.saving!==undefined) res.saving=ex.saving; res._ver.extras=ex.ver; res.flow=ex.flow; res._flowOk=ex.flowOk; }
 
-  // 以流動電費反推度數（獨立驗算）：與讀到的度數一致 → 通過；不一致或讀不到 → 以反推結果為準
+  // 經常度數：多個獨立來源「計分投票」，得分最高者勝出
+  //  ① 流動電費計算式（$2290.3=1.78x240+2.26x420+3.13x292）各段乘數相加 = 度數，帳單上印好的，最可靠
+  //  ② 左欄倒數第二行的單行精讀多次投票  ③ 一般欄位讀值  ④ 由流動電費經電價級距反推（依賴日期，權重較低）
   const inv=ocrInvertKwh(res.flow,res.start,res.end,ctx.tiers);
-  // 反推依賴計費期間日期，日期差一兩天就會偏差；直接讀到的度數多數決一致時以它為準
-  if(inv!==null && (inv===kwh || (!strong && (res._ver.extras || kwh===null || res._flowOk)))){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
-  else if(kwh!==null) res.kwh=kwh;              // 金額沒通過驗算時，反推結果不可信，採用直接讀到的度數
+  const fm=ocrFormulaKwh(rows,ctx.tiers);
+  const score={}, add=(v,w)=>{ if(v!==null && v!==undefined && v>=10 && v<=99999) score[v]=(score[v]||0)+w; };
+  add(fm.g1,2); add(fm.g2,2);
+  add(voteBest, strong?3:1);
+  add(kwh,1);
+  add(inv, res._ver.extras?2:1);
+  // 反向驗算：候選度數代入電價級距算出的流動電費，與帳單印的金額相符 → 加分（可抓到算式最後一段「餘數」讀錯）
+  if(res.flow>0 && res.start && res.end && ctx.tiers && ctx.tiers.length && (res._ver.extras || res._flowOk)){
+    const frac=ocrSummerFrac(res.start,res.end);
+    Object.keys(score).forEach(k=>{ if([2,1].some(m=>Math.abs(ocrElecCost(+k,ctx.tiers,m,frac)-res.flow)<=0.7)) score[k]+=2; });
+  }
+  const keys=Object.keys(score).sort((a,b)=>score[b]-score[a] || (a==fm.g1?-1:b==fm.g1?1:0));
+  if(keys.length){ res.kwh=+keys[0]; res._kscore=score[keys[0]]; res._ver.kwh=score[keys[0]]>=4; res._fm=fm; }
   return res;
 }
 
@@ -1226,6 +1265,7 @@ function ocrMergeResults(list){
   const out={};
   Object.keys(G).forEach(g=>{
     const cands=list.map(r=>({r, n:G[g].filter(f=>r[f]!==undefined).length, ver:!!(r._ver&&r._ver[g])}));
+    if(g==='kwh') cands.sort((a,b)=>((b.r._kscore||0)-(a.r._kscore||0)));
     let best=cands.filter(c=>c.ver).sort((a,b)=>b.n-a.n)[0] || (g==='extras'?null:cands.filter(c=>c.n>0).sort((a,b)=>b.n-a.n)[0]);   // 補收／節電未通過總額驗算就不帶入，免得算錯
     if(best) G[g].forEach(f=>{ if(best.r[f]!==undefined) out[f]=best.r[f]; });
   });
