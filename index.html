@@ -1161,7 +1161,8 @@ function parseElectricBill(raw, strips, ctx){
 
   // 以流動電費反推度數（獨立驗算）：與讀到的度數一致 → 通過；不一致或讀不到 → 以反推結果為準
   const inv=ocrInvertKwh(res.flow,res.start,res.end,ctx.tiers);
-  if(inv!==null && (res._ver.extras || kwh===null || inv===kwh || (!strong && res._flowOk))){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
+  // 反推依賴計費期間日期，日期差一兩天就會偏差；直接讀到的度數多數決一致時以它為準
+  if(inv!==null && (inv===kwh || (!strong && (res._ver.extras || kwh===null || res._flowOk)))){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
   else if(kwh!==null) res.kwh=kwh;              // 金額沒通過驗算時，反推結果不可信，採用直接讀到的度數
   return res;
 }
