@@ -1,0 +1,17 @@
+{
+  "name": "住宅用（表燈非營業用）累進電價",
+  "source": "台灣電力公司",
+  "sourceName": "台電-簡要電價表(住宅用)",
+  "sourceUrl": "https://www.taipower.com.tw/2289/2290/46940/46945/normalPost",
+  "updated": "2026-07-20",
+  "unit": "元/度",
+  "note": "級距 min/max 為累進度數界線（max 為 null 代表無上限）；nonSummer=非夏月、summer=夏月（每年6/1~9/30）。調整電價時直接修改此檔數字即可。",
+  "tiers": [
+    { "label": "120度以下部分",  "min": 0,    "max": 120,  "nonSummer": 1.79, "summer": 1.78 },
+    { "label": "121~330度部分",  "min": 120,  "max": 330,  "nonSummer": 2.26, "summer": 2.55 },
+    { "label": "331~500度部分",  "min": 330,  "max": 500,  "nonSummer": 3.13, "summer": 3.80 },
+    { "label": "501~700度部分",  "min": 500,  "max": 700,  "nonSummer": 4.24, "summer": 5.14 },
+    { "label": "701~1000度部分", "min": 700,  "max": 1000, "nonSummer": 5.27, "summer": 6.44 },
+    { "label": "1001度以上部分", "min": 1000, "max": null, "nonSummer": 7.03, "summer": 8.86 }
+  ]
+}
