@@ -1122,7 +1122,11 @@ function parseElectricBill(raw, strips, ctx){
   if(k40>=0){ const n=kl.slice(k40+1).find(n=>n!==null && n>=10); if(n) kwh=n; }
   // 單行精讀的多次投票結果（至少 2 次相同才採用，優先於一般讀值）
   if(strips.kwhVotes && strips.kwhVotes.length){
-    const cnt={}; strips.kwhVotes.forEach(v=>{ cnt[v]=(cnt[v]||0)+1; });
+    let vs=strips.kwhVotes.filter(v=>v!==40); if(!vs.length) vs=strips.kwhVotes.slice();
+    const cnt={}; vs.forEach(v=>{ cnt[v]=(cnt[v]||0)+1; });
+    Object.keys(cnt).forEach(a=>{                                 // 「71409」這種多讀了雜訊字元的結果，也算支持「1409」
+      vs.forEach(u=>{ const us=String(u), as=String(a); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) cnt[a]++; });
+    });
     const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]||(+b)-(+a))[0];
     if(cnt[best]>=2 || kwh===null) kwh=+best;
     if(cnt[best]>=2) strong=true;
@@ -1336,10 +1340,74 @@ async function ocrReadStrips(canvas, regions, onProgress){
   }
   return out;
 }
+/* 以「墨跡橫向投影」把欄位切成一行一行：不靠辨識結果就能找出「倒數第二行」。
+   左欄數字（底度40、(kWh)、經常度數、公共分攤戶數）自成一群，其下方有明顯空白，群內倒數第二行 = 經常度數 */
+function ocrInkBands(c){
+  const w = c.width, h = c.height, d = c.getContext('2d',{willReadFrequently:true}).getImageData(0,0,w,h).data;
+  const x0 = 40, x1 = w - 40, rows = new Array(h).fill(0);
+  const hist = new Uint32Array(256); let tot = 0;
+  for(let y=0;y<h;y++) for(let x=x0;x<x1;x++){ hist[d[(y*w+x)*4]]++; tot++; }
+  let acc = 0, bg = 255; for(let v=0;v<256;v++){ acc += hist[v]; if(acc >= tot*0.8){ bg = v; break; } }
+  const T = Math.max(30, bg*0.28); c._inkT = T;                                   // 比背景暗很多才算墨跡（螢光筆、陰影不算）
+  const colInk = new Uint32Array(w);
+  for(let y=0;y<h;y++) for(let x=x0;x<x1;x++) if(d[(y*w+x)*4] < T) colInk[x]++;
+  for(let y=0;y<h;y++){ let n=0; for(let x=x0;x<x1;x++) if(colInk[x] < 0.5*h && d[(y*w+x)*4] < T) n++; rows[y]=n; }   // 略過整欄都是墨跡的直線（表格框線）
+  const thr = Math.max(2, 0.01*(x1-x0)), raw = [];
+  let s = -1, gap = 0;
+  for(let y=0;y<h;y++){
+    if(rows[y] >= thr){ if(s<0) s=y; gap=0; }
+    else if(s>=0){ gap++; if(gap>3){ raw.push({y0:s, y1:y-gap}); s=-1; gap=0; } }
+  }
+  if(s>=0) raw.push({y0:s, y1:h-1});
+  // 兩行貼太近而連成一塊：高度明顯大於一般行高者，在墨跡最少的那一列切開
+  const hs0 = raw.map(b=>b.y1-b.y0+1).sort((a,b)=>a-b), base = hs0[Math.floor(hs0.length/2)] || 1;
+  for(let i=0;i<raw.length;i++){
+    const b = raw[i], bh = b.y1-b.y0+1;
+    if(bh > 1.6*base){
+      const lo = b.y0 + Math.round(0.3*base), hi = b.y1 - Math.round(0.3*base);
+      let m = lo; for(let y=lo;y<=hi;y++) if(rows[y] < rows[m]) m = y;
+      raw.splice(i, 1, {y0:b.y0, y1:m-1}, {y0:m+1, y1:b.y1}); i--;
+    }
+  }
+  const maxH = Math.max(0, ...raw.map(b=>b.y1-b.y0+1));
+  const bands = raw.filter(b=> (b.y1-b.y0+1) >= 0.45*maxH);
+  if(!bands.length) return [];
+  const medH = bands.map(b=>b.y1-b.y0+1).sort((a,b)=>a-b)[Math.floor(bands.length/2)];
+  const cluster = [bands[0]];
+  for(let i=1;i<bands.length;i++){
+    if(bands[i].y0 - bands[i-1].y1 > 2.2*medH) break;               // 大段空白 = 這一群結束
+    cluster.push(bands[i]);
+  }
+  return cluster;
+}
+async function ocrBandVotes(c, onProgress){
+  const votes = [], cl = ocrInkBands(c);
+  if(cl.length < 2) return votes;
+  const b = cl[cl.length-2];                                        // 公共分攤戶數的上一行
+  const h = b.y1 - b.y0 + 1, pad = Math.round(h*0.4);
+  const y0 = Math.max(0, b.y0 - pad), y1 = Math.min(c.height, b.y1 + pad + 1);
+  const T = c._inkT || 90;
+  for(const [th, psm, bin] of [[110,'7',0],[160,'7',0],[90,'8',0],[130,'7',1],[190,'7',1],[100,'8',1]]){
+    const s = th/h, r = document.createElement('canvas'), W = Math.round((c.width-80)*s), H = Math.round((y1-y0)*s);
+    r.width = W + 160; r.height = H + 120;
+    const x = r.getContext('2d',{willReadFrequently:true}); x.fillStyle='#fff'; x.fillRect(0,0,r.width,r.height);
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+    x.drawImage(c, 40, y0, c.width-80, y1-y0, 80, 60, W, H);
+    if(bin){                                                          // 二值化：只留深色字，去掉螢光筆／陰影底色
+      const im = x.getImageData(0,0,r.width,r.height), p = im.data;
+      for(let i=0;i<p.length;i+=4){ const v = p[i] < T*1.6 ? 0 : 255; p[i]=p[i+1]=p[i+2]=v; }
+      x.putImageData(im,0,0);
+    }
+    const d = await ocrRecognize(r, psm, onProgress, '0123456789');
+    const m = /(\d{2,6})/.exec(String(d.text||'').replace(/\s+/g,''));
+    if(m && +m[1] >= 10) votes.push(+m[1]);
+  }
+  return votes;
+}
 /* 經常度數在左欄「底度 40」之後（左欄數字由上而下：40、經常度數、公共分攤戶數，所以是倒數第二行）。
    找到那一行後，單獨裁成單行、用不同放大倍率與模式各讀幾次，多次投票，避免單次讀錯數字 */
 async function ocrRefineKwh(canvas, c, data, onProgress){
-  const o = c._off, votes = [];
+  const o = c._off, votes = await ocrBandVotes(c, onProgress);
   const toks = tokensFromData(data).map(t=>({ n:(/^[^\d]?(\d{1,6})[^\d]?$/.exec(t.t)||[])[1], t }))
     .filter(x=>x.n!==undefined).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
   let pick = null;
