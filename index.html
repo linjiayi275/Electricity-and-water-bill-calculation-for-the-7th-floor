@@ -1034,7 +1034,7 @@ function ocrElecCost(k,tiers,mult,frac){
 function ocrInvertKwh(flow,start,end,tiers){
   if(!tiers||!tiers.length||!start||!end||!(flow>0)) return null;
   const frac=ocrSummerFrac(start,end); let best=null;
-  [2,1].forEach(mult=>{
+  [2].forEach(mult=>{                       // 帳單為兩個月一期，級距寬度 ×2；不再試 ×1（會誤中別的度數，例如 952 ↔ 742）
     for(let k=1;k<=8000;k++){
       const diff=Math.abs(ocrElecCost(k,tiers,mult,frac)-flow);
       if(diff<=0.7 && (!best||diff<best.diff-1e-9)) best={k,diff};
@@ -1074,11 +1074,16 @@ function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
     else regions.usage=box(x1c-0.48*W-0.07*W, first.y0, x1c-0.48*W+0.07*W, first.y0+16*p);
   } else {
     regions.charges=box(x1c-0.14*W, first.y0-3*p, x1c+0.03*W, last.y1+4.5*p);
-    const a=tokens.find(t=>t.x0<W*0.45 && /^[^\d]?40[^\d]?$/.test(t.t));
+    const a=tokens.filter(t=>t.x1<x1c-0.12*W && t.y0>first.y0-0.5*p && t.y0<first.y0+10*p && /^[^\d]?40[^\d]?$/.test(t.t)).sort((u,v)=>u.y0-v.y0)[0];
     const bw = a ? 2.6*(x1c-a.x1) : 0.8*W, ax = a ? a.x1 : x1c-0.39*bw, ay = a ? a.y0 : first.y0+0.075*bw;
     regions.dates=box(ax-0.40*bw, ay+0.26*bw, ax+0.09*bw, ay+0.62*bw);       // 左欄下方「計費期間／本次抄表日」三行
-    if(a) regions.kwh=box(a.x1-0.1*W, a.y0-0.6*medH, a.x1+0.02*W, a.y1+8*p);
-    else regions.kwh=box(x1c-0.52*W, first.y0+0.5*p, x1c-0.22*W, first.y0+16*p);
+    if(a){ const gh=Math.max(a.y1-a.y0,medH); regions.kwh=box(a.x1-0.1*W, a.y0-0.35*gh, a.x1+0.015*W, a.y1+4.4*gh); }   // 只含 40／(kWh)／經常度數／公共分攤戶數 這幾行
+    else {
+      // 沒讀到「40」時，改用「Energy Consumption(kWh)」那一行當定位點：它與下面的經常度數、公共分攤戶數靠右對齊在同一條線上
+      const hdr=tokens.filter(t=>t.x1<x1c-0.12*W && t.y0>first.y0 && t.y0<first.y0+10*p && /kwh|consump|tion\(/i.test(t.t)).sort((u,v)=>v.x1-u.x1)[0];
+      if(hdr){ const gh=Math.max(hdr.y1-hdr.y0,medH); regions.kwh=box(hdr.x1-0.1*W, hdr.y0-1.7*gh, hdr.x1+0.015*W, hdr.y1+3.6*gh); }
+      else regions.kwh=box(x1c-0.52*W, first.y0+0.5*p, x1c-0.22*W, first.y0+16*p);
+    }
   }
   return regions;
 }
@@ -1144,19 +1149,21 @@ function parseElectricBill(raw, strips, ctx){
   if(per){ res.start=per[0]; res.end=per[1]; }
 
   // 經常度數：左欄「底度 40」的下一個數字（底度固定為 40，其後依序為經常度數、公共分攤戶數）
-  let kwh=null, strong=false, voteBest=null;
+  let kwh=null, strong=false, voteBest=null, voteCount=0;
   const kl=ocrLines(strips.kwh).map(ocrIntOfLine);
   const k40=kl.indexOf(40);
   if(k40>=0){ const n=kl.slice(k40+1).find(n=>n!==null && n>=10); if(n) kwh=n; }
-  // 單行精讀的多次投票結果（至少 2 次相同才採用，優先於一般讀值）
-  if(strips.kwhVotes && strips.kwhVotes.length){
-    let vs=strips.kwhVotes.filter(v=>v!==40); if(!vs.length) vs=strips.kwhVotes.slice();
-    const cnt={}; vs.forEach(v=>{ cnt[v]=(cnt[v]||0)+1; });
-    Object.keys(cnt).forEach(a=>{                                 // 「71409」這種多讀了雜訊字元的結果，也算支持「1409」
-      vs.forEach(u=>{ const us=String(u), as=String(a); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) cnt[a]++; });
-    });
-    const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]||(+b)-(+a))[0];
-    voteBest=+best; if(cnt[best]>=2) strong=true;
+  // 單行精讀的多次投票：把「欄位讀值」也算一票；至少 2 票相同才採用，否則寧可留空（淺紅底）讓使用者輸入，不帶入可疑的數字
+  {
+    let vs=(strips.kwhVotes||[]).filter(v=>v!==40); if(kwh!==null && kwh!==40) vs=vs.concat([kwh]);
+    if(vs.length){
+      const cnt={}; vs.forEach(v=>{ cnt[v]=(cnt[v]||0)+1; });
+      Object.keys(cnt).forEach(a=>{                                 // 「71409」這種多讀了雜訊字元的結果，也算支持「1409」
+        vs.forEach(u=>{ const us=String(u), as=String(a); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) cnt[a]++; });
+      });
+      const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]||(+b)-(+a))[0];
+      if(cnt[best]>=2){ voteBest=+best; voteCount=cnt[best]; strong=true; }
+    }
   }
   if(kwh===null){
     const ints=tokens.map(t=>({t,n:ocrIntOf(t)})).filter(x=>x.n!==null && x.t.x0<W*0.45).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
@@ -1186,23 +1193,9 @@ function parseElectricBill(raw, strips, ctx){
   let a1=attempt(dec,totals), a2=attempt(tdec,tTotals), ex=(a1&&a1.ver)?a1:(a2&&a2.ver)?a2:(a1||a2);
   if(ex){ if(ex.adj!==undefined) res.adj=ex.adj; if(ex.saving!==undefined) res.saving=ex.saving; res._ver.extras=ex.ver; res.flow=ex.flow; res._flowOk=ex.flowOk; }
 
-  // 經常度數：多個獨立來源「計分投票」，得分最高者勝出
-  //  ① 流動電費計算式（$2290.3=1.78x240+2.26x420+3.13x292）各段乘數相加 = 度數，帳單上印好的，最可靠
-  //  ② 左欄倒數第二行的單行精讀多次投票  ③ 一般欄位讀值  ④ 由流動電費經電價級距反推（依賴日期，權重較低）
-  const inv=ocrInvertKwh(res.flow,res.start,res.end,ctx.tiers);
-  const fm=ocrFormulaKwh(rows,ctx.tiers);
-  const score={}, add=(v,w)=>{ if(v!==null && v!==undefined && v>=10 && v<=99999) score[v]=(score[v]||0)+w; };
-  add(fm.g1,2); add(fm.g2,2);
-  add(voteBest, strong?3:1);
-  add(kwh,1);
-  add(inv, res._ver.extras?2:1);
-  // 反向驗算：候選度數代入電價級距算出的流動電費，與帳單印的金額相符 → 加分（可抓到算式最後一段「餘數」讀錯）
-  if(res.flow>0 && res.start && res.end && ctx.tiers && ctx.tiers.length && (res._ver.extras || res._flowOk)){
-    const frac=ocrSummerFrac(res.start,res.end);
-    Object.keys(score).forEach(k=>{ if([2,1].some(m=>Math.abs(ocrElecCost(+k,ctx.tiers,m,frac)-res.flow)<=0.7)) score[k]+=2; });
-  }
-  const keys=Object.keys(score).sort((a,b)=>score[b]-score[a] || (a==fm.g1?-1:b==fm.g1?1:0));
-  if(keys.length){ res.kwh=+keys[0]; res._kscore=score[keys[0]]; res._ver.kwh=score[keys[0]]>=4; res._fm=fm; }
+  // 經常度數：只「讀」，不計算。取左欄倒數第二行（公共分攤戶數的上一行）單行精讀的多次投票結果；
+  // 讀不到才退回一般欄位讀值。不再用電費反推或計算式去推算／覆蓋。
+  if(voteBest!==null){ res.kwh=voteBest; res._kscore=voteCount; res._ver.kwh=voteCount>=2; }
   return res;
 }
 
@@ -1393,7 +1386,7 @@ function ocrInkBands(c){
   const colInk = new Uint32Array(w);
   for(let y=0;y<h;y++) for(let x=x0;x<x1;x++) if(d[(y*w+x)*4] < T) colInk[x]++;
   for(let y=0;y<h;y++){ let n=0; for(let x=x0;x<x1;x++) if(colInk[x] < 0.5*h && d[(y*w+x)*4] < T) n++; rows[y]=n; }   // 略過整欄都是墨跡的直線（表格框線）
-  const thr = Math.max(2, 0.01*(x1-x0)), raw = [];
+  const thr = 2, raw = [];
   let s = -1, gap = 0;
   for(let y=0;y<h;y++){
     if(rows[y] >= thr){ if(s<0) s=y; gap=0; }
