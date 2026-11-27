@@ -854,12 +854,12 @@ function ocrEnhance(c){
   return c;
 }
 /* 從「原圖」裁出畫布座標 b 的範圍，放大並增強對比。b 為預處理畫布座標；沒有原圖時退回從畫布裁 */
-function ocrCropEnhanced(canvas, b, target){
+function ocrCropEnhanced(canvas, b, target, maxScale){
   const src=canvas._src||canvas, k=canvas._src?canvas._k:1;
   const sx=Math.max(0,Math.round(b.x0/k)), sy=Math.max(0,Math.round(b.y0/k));
   const sw=Math.max(1,Math.min((src.naturalWidth||src.width)-sx,Math.round((b.x1-b.x0)/k)));
   const sh=Math.max(1,Math.min((src.naturalHeight||src.height)-sy,Math.round((b.y1-b.y0)/k)));
-  const s=Math.max(1,Math.min(3,(target||1000)/sw));
+  const s=Math.max(1,Math.min(maxScale||3,(target||1000)/sw));
   const c=document.createElement('canvas'); c.width=Math.round(sw*s)+80; c.height=Math.round(sh*s)+80;
   const ctx=c.getContext('2d',{willReadFrequently:true});
   ctx.fillStyle='#fff'; ctx.fillRect(0,0,c.width,c.height);
@@ -1116,10 +1116,17 @@ function parseElectricBill(raw, strips, ctx){
   if(per){ res.start=per[0]; res.end=per[1]; }
 
   // 經常度數：左欄「底度 40」的下一個數字（底度固定為 40，其後依序為經常度數、公共分攤戶數）
-  let kwh=null;
+  let kwh=null, strong=false;
   const kl=ocrLines(strips.kwh).map(ocrIntOfLine);
   const k40=kl.indexOf(40);
   if(k40>=0){ const n=kl.slice(k40+1).find(n=>n!==null && n>=10); if(n) kwh=n; }
+  // 單行精讀的多次投票結果（至少 2 次相同才採用，優先於一般讀值）
+  if(strips.kwhVotes && strips.kwhVotes.length){
+    const cnt={}; strips.kwhVotes.forEach(v=>{ cnt[v]=(cnt[v]||0)+1; });
+    const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]||(+b)-(+a))[0];
+    if(cnt[best]>=2 || kwh===null) kwh=+best;
+    if(cnt[best]>=2) strong=true;
+  }
   if(kwh===null){
     const ints=tokens.map(t=>({t,n:ocrIntOf(t)})).filter(x=>x.n!==null && x.t.x0<W*0.45).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
     const i40=ints.findIndex(x=>x.n===40);
@@ -1143,14 +1150,14 @@ function parseElectricBill(raw, strips, ctx){
     if(d.length>=2){ pub=d[1].v; extras=d.slice(2,4); }
     // 只讀到 2 筆，且「流動+第2筆」對不上總金額 → 第2筆其實是節電獎勵/補收（公共設施電費漏讀）
     if(d.length===2 && tt.length && !tt.some(T=>Math.abs(Math.round(flow+d[1].v)-T)<=1)){ pub=null; extras=[d[1]]; }
-    const r=ocrElecExtras(flow,pub,extras,tt); r.flow=flow; return r;
+    const r=ocrElecExtras(flow,pub,extras,tt); r.flow=flow; r.flowOk=d.slice(1).every(x=>x.neg||x.v<=flow); return r;
   };
   let a1=attempt(dec,totals), a2=attempt(tdec,tTotals), ex=(a1&&a1.ver)?a1:(a2&&a2.ver)?a2:(a1||a2);
-  if(ex){ if(ex.adj!==undefined) res.adj=ex.adj; if(ex.saving!==undefined) res.saving=ex.saving; res._ver.extras=ex.ver; res.flow=ex.flow; }
+  if(ex){ if(ex.adj!==undefined) res.adj=ex.adj; if(ex.saving!==undefined) res.saving=ex.saving; res._ver.extras=ex.ver; res.flow=ex.flow; res._flowOk=ex.flowOk; }
 
   // 以流動電費反推度數（獨立驗算）：與讀到的度數一致 → 通過；不一致或讀不到 → 以反推結果為準
   const inv=ocrInvertKwh(res.flow,res.start,res.end,ctx.tiers);
-  if(inv!==null && (res._ver.extras || kwh===null || inv===kwh)){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
+  if(inv!==null && (res._ver.extras || kwh===null || inv===kwh || (!strong && res._flowOk))){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
   else if(kwh!==null) res.kwh=kwh;              // 金額沒通過驗算時，反推結果不可信，採用直接讀到的度數
   return res;
 }
@@ -1325,8 +1332,33 @@ async function ocrReadStrips(canvas, regions, onProgress){
     const c = ocrCropEnhanced(canvas, regions[name], 1000);
     const data = await ocrRecognize(c, '6', onProgress, '0123456789.,/-');
     out[name] = data.text || '';
+    if(name === 'kwh'){ try{ out.kwhVotes = await ocrRefineKwh(canvas, c, data, onProgress); }catch(e){ out.kwhVotes = []; } }
   }
   return out;
+}
+/* 經常度數在左欄「底度 40」之後（左欄數字由上而下：40、經常度數、公共分攤戶數，所以是倒數第二行）。
+   找到那一行後，單獨裁成單行、用不同放大倍率與模式各讀幾次，多次投票，避免單次讀錯數字 */
+async function ocrRefineKwh(canvas, c, data, onProgress){
+  const o = c._off, votes = [];
+  const toks = tokensFromData(data).map(t=>({ n:(/^[^\d]?(\d{1,6})[^\d]?$/.exec(t.t)||[])[1], t }))
+    .filter(x=>x.n!==undefined).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
+  let pick = null;
+  const i40 = toks.findIndex(x=>+x.n===40);
+  if(i40 >= 0 && toks[i40+1]) pick = toks[i40+1];
+  else if(toks.length >= 2) pick = toks[toks.length-2];          // 倒數第二行
+  if(!pick) return votes;
+  const first = +pick.n; if(first >= 10) votes.push(first);
+  const t = pick.t, h = t.y1 - t.y0, w = t.x1 - t.x0;
+  const cv = (x,y)=> ({ x:(o.x + (x - o.pad)/o.s)*o.k, y:(o.y + (y - o.pad)/o.s)*o.k });
+  const a = cv(t.x0 - 0.5*h - w*0.15, t.y0 - 0.35*h), b = cv(t.x1 + 0.5*h + w*0.15, t.y1 + 0.35*h);
+  const box = { x0:a.x, y0:a.y, x1:b.x, y1:b.y };
+  for(const [target, psm, ms] of [[420,'7',6],[700,'7',8],[560,'8',7]]){
+    const rc = ocrCropEnhanced(canvas, box, target, ms);
+    const d = await ocrRecognize(rc, psm, onProgress, '0123456789');
+    const m = /(\d{2,6})/.exec(String(d.text||'').replace(/\s+/g,''));
+    if(m && +m[1] >= 10) votes.push(+m[1]);
+  }
+  return votes;
 }
 /* 第三輪：把整張圖切成有重疊的小塊，每塊從原圖取、放大後重讀。小字（計費期間那行）整頁讀不到時，切塊後常能讀到 */
 async function ocrTilePass(canvas, onProgress){
@@ -1372,7 +1404,7 @@ function ocrDumpHtml(dump){
     dump.forEach(([name, d])=>{
       txt += '## ' + name + '\n';
       if(Array.isArray(d)) txt += ocrRows(ocrPrepTokens(d)).map(r=>r.str).join('\n').slice(0,5000) + '\n';
-      else Object.keys(d).forEach(k=>{ txt += '[' + k + ']\n' + String(d[k]).slice(0,1200) + '\n'; });
+      else Object.keys(d).forEach(k=>{ txt += '[' + k + ']\n' + (Array.isArray(d[k]) ? d[k].join(', ') : String(d[k]).slice(0,1200)) + '\n'; });
     });
   }catch(e){ txt += String(e); }
   return '<details><summary>辨識原文（除錯用，可複製後提供給開發者）</summary><textarea readonly onfocus="this.select()">' + esc(txt) + '</textarea></details>';
@@ -1458,7 +1490,7 @@ async function runOcr(key, dataUrl){
     if(key==='e2_8') html += '補收(退)金額、節電獎勵若帳單有列，請確認是否正確帶入；沒有則留空。';
     if(!filled.length) html = '<strong>未能辨識到任何欄位，請改拍較清晰的照片或手動輸入。</strong>';
     window.__ocrDump = rawDump;
-    if(missing.length || !filled.length) html += ocrDumpHtml(rawDump);
+    html += ocrDumpHtml(rawDump);
     setOcrStatus(key, '', missing.length || !filled.length ? 'err' : 'done', undefined, html);
   }catch(err){
     console.error(err);
