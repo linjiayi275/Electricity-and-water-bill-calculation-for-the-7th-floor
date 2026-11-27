@@ -253,6 +253,9 @@
   .price-note{font-size:12.5px;color:var(--sub);margin-top:14px;line-height:1.7;}
   .price-note code{background:#f1f1f1;padding:1px 5px;border-radius:4px;font-family:"JetBrains Mono",monospace;font-size:12px;}
   #priceMeta{margin-top:4px;}
+
+.ocr-status details{margin-top:8px;font-size:12px;font-weight:400;color:#555}
+.ocr-status textarea{width:100%;height:9em;font-size:11px;color:#333;background:#fff;border:1px solid #ccc;border-radius:6px;margin-top:4px;box-sizing:border-box}
 </style>
 </head>
 <body>
@@ -835,7 +838,35 @@ async function preprocessForOCR(src){
     }
   }
   ctx.putImageData(img,0,0);
+  c._src=im; c._k=scale;               // 保留原圖與縮放比：之後裁切欄位時直接從原圖取，細節比縮小後的畫布多
   return c;
+}
+/* 灰階＋局部對比拉伸（不用 ctx.filter，iOS Safari 不支援） */
+function ocrEnhance(c){
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  const img=ctx.getImageData(0,0,c.width,c.height), d=img.data, n=d.length/4;
+  const g=new Uint8ClampedArray(n), hist=new Uint32Array(256);
+  for(let i=0,p=0;i<d.length;i+=4,p++){ const v=(d[i]*299+d[i+1]*587+d[i+2]*114)/1000; g[p]=v; hist[v|0]++; }
+  const at=q=>{ let a=0; const t=n*q; for(let v=0;v<256;v++){ a+=hist[v]; if(a>=t) return v; } return 255; };
+  const lo=at(0.02), hi=Math.max(lo+30, at(0.75));
+  for(let i=0,p=0;i<d.length;i+=4,p++){ let v=(g[p]-lo)/(hi-lo); v=v<0?0:v>1?1:v; d[i]=d[i+1]=d[i+2]=v*255; d[i+3]=255; }
+  ctx.putImageData(img,0,0);
+  return c;
+}
+/* 從「原圖」裁出畫布座標 b 的範圍，放大並增強對比。b 為預處理畫布座標；沒有原圖時退回從畫布裁 */
+function ocrCropEnhanced(canvas, b, target){
+  const src=canvas._src||canvas, k=canvas._src?canvas._k:1;
+  const sx=Math.max(0,Math.round(b.x0/k)), sy=Math.max(0,Math.round(b.y0/k));
+  const sw=Math.max(1,Math.min((src.naturalWidth||src.width)-sx,Math.round((b.x1-b.x0)/k)));
+  const sh=Math.max(1,Math.min((src.naturalHeight||src.height)-sy,Math.round((b.y1-b.y0)/k)));
+  const s=Math.max(1,Math.min(3,(target||1000)/sw));
+  const c=document.createElement('canvas'); c.width=Math.round(sw*s)+80; c.height=Math.round(sh*s)+80;
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,c.width,c.height);
+  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality='high';
+  ctx.drawImage(src,sx,sy,sw,sh,40,40,Math.round(sw*s),Math.round(sh*s));
+  c._off={x:sx,y:sy,s:s,pad:40,k:k};
+  return ocrEnhance(c);
 }
 /* ==OCR_PRE_END== */
 
@@ -859,6 +890,11 @@ function ocrPickDates(s){          // 民國 1xx 年；「至」常被讀成數�
   const re=/(1\d{2})[\/／.．\-|lI丨](\d{1,2})[\/／.．\-|lI丨](\d{1,2})/g;
   const list=[]; let m;
   while((m=re.exec(s))){ const iso=ocrToISO(m[1],m[2],m[3]); if(iso) list.push(iso); }
+  return list;
+}
+function ocrPickDatesLoose(s){      // 裁切欄位用：年份開頭的 1 可能被吃掉（13/04/09 → 113/04/09）
+  const re=/(\d{2,3})[\/／.．\-|lI丨](\d{1,2})[\/／.．\-|lI丨](\d{1,2})/g, list=[]; let m;
+  while((m=re.exec(s))){ let y=m[1]; if(y.length===2) y='1'+y; if(y[0]!=='1') continue; const iso=ocrToISO(y,m[2],m[3]); if(iso) list.push(iso); }
   return list;
 }
 function ocrIntOf(t){              // 允許前後多一個雜訊字元，例如「2413)」
@@ -1011,12 +1047,12 @@ function ocrLines(text){ return String(text||'').split(/\n/).map(l=>l.trim().rep
 function ocrPieces(l){ return l.split(' ').reverse(); }   // 由右而左的片段（行首常有雜訊字元）
 function ocrDecOfLine(l){   // 帳單金額皆為一位小數；尾端的「元」常被多讀成 0/7，所以只取第一位小數
   for(const p of ocrPieces(l)){
-    const m=/^([-−–—﹣－一~]?)\$?(\d{1,3}(?:,\d{3})*|\d+)\.(\d)\d{0,2}\.?$/.exec(p);
+    const m=/^([-−–—﹣－一~]?)\$?(\d{1,3}(?:,\d{3})*|\d+)\.(\d)\d{0,2}[.,]?$/.exec(p);
     if(m) return {v:parseFloat(m[2].replace(/,/g,'')+'.'+m[3]), neg:!!m[1]};
   }
   return null;
 }
-function ocrIntOfLine(l){ for(const p of ocrPieces(l)){ const m=/^\$?(\d{1,3}(?:,\d{3})+|\d+)$/.exec(p.replace(/[元*]/g,'')); if(m) return +m[1].replace(/,/g,''); } return null; }
+function ocrIntOfLine(l){ for(const p of ocrPieces(l)){ const q=p.replace(/[元*]/g,''); const m=/^\$?(\d{1,3}(?:,\d{3})+|\d+)$/.exec(q)||/^\$?(\d{1,3},\d{3})\d$/.exec(q); if(m) return +m[1].replace(/,/g,''); } return null; }
 
 /* ---------- 規劃要「裁切再辨識」的欄位（座標為辨識影像上的像素）---------- */
 function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
@@ -1039,8 +1075,10 @@ function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
   } else {
     regions.charges=box(x1c-0.14*W, first.y0-3*p, x1c+0.03*W, last.y1+4.5*p);
     const a=tokens.find(t=>t.x0<W*0.45 && /^[^\d]?40[^\d]?$/.test(t.t));
+    const bw = a ? 2.6*(x1c-a.x1) : 0.8*W, ax = a ? a.x1 : x1c-0.39*bw, ay = a ? a.y0 : first.y0+0.075*bw;
+    regions.dates=box(ax-0.40*bw, ay+0.26*bw, ax+0.09*bw, ay+0.62*bw);       // 左欄下方「計費期間／本次抄表日」三行
     if(a) regions.kwh=box(a.x1-0.1*W, a.y0-0.6*medH, a.x1+0.02*W, a.y1+8*p);
-    else { const r=ratio||0.34; regions.kwh=box(x1c-r*W-0.07*W, first.y0+0.5*p, x1c-r*W+0.07*W, first.y0+16*p); }
+    else regions.kwh=box(x1c-0.52*W, first.y0+0.5*p, x1c-0.22*W, first.y0+16*p);
   }
   return regions;
 }
@@ -1059,7 +1097,22 @@ function parseElectricBill(raw, strips, ctx){
   for(let i=0;i+1<dateRows.length && !per;i++){
     if(ocrDayDiff(dateRows[i].ds[0],dateRows[i].ds[1])>=0 && ocrDayDiff(dateRows[i].ds[1], dateRows[i+1].ds[0])===1){ per=dateRows[i].ds; res._ver.period=true; }
   }
-  if(!per){ const x=dateRows.find(x=>{const d=ocrDayDiff(x.ds[0],x.ds[1]); return d>=25 && d<=100;}); if(x) per=x.ds; }
+  if(!per){ const x=dateRows.find(x=>{const d=ocrDayDiff(x.ds[0],x.ds[1]); return d>=55 && d<=70;}); if(x) per=x.ds; }
+  // 裁切後的日期欄位：三行 = 計費期間(起至迄)、本次抄表日、下次抄表日；迄日+1 = 本次抄表日 即通過驗算
+  if(strips.dates){
+    const L=ocrLines(strips.dates).map(ocrPickDatesLoose);
+    const ds=L.reduce((a,b)=>a.concat(b),[]);
+    for(let i=0;i+2<ds.length;i++){
+      const d=ocrDayDiff(ds[i],ds[i+1]);
+      if(d>=25 && d<=100 && ocrDayDiff(ds[i+1],ds[i+2])===1){ per=[ds[i],ds[i+1]]; res._ver.period=true; break; }
+    }
+    if(!per){ const l=L.find(x=>x.length>=2 && ocrDayDiff(x[0],x[1])>=55 && ocrDayDiff(x[0],x[1])<=70); if(l) per=[l[0],l[1]]; }
+    if(!per){                      // 只讀到起日：下一行（本次抄表日）−1 天 = 迄日
+      for(let i=0;i+1<L.length && !per;i++){
+        if(L[i].length===1 && L[i+1].length>=1){ const d=ocrDayDiff(L[i][0],L[i+1][0]); if(d>=56 && d<=71) per=[L[i][0], new Date(Date.parse(L[i+1][0]+'T00:00:00Z')-86400000).toISOString().slice(0,10)]; }
+      }
+    }
+  }
   if(per){ res.start=per[0]; res.end=per[1]; }
 
   // 經常度數：左欄「底度 40」的下一個數字（底度固定為 40，其後依序為經常度數、公共分攤戶數）
@@ -1097,8 +1150,8 @@ function parseElectricBill(raw, strips, ctx){
 
   // 以流動電費反推度數（獨立驗算）：與讀到的度數一致 → 通過；不一致或讀不到 → 以反推結果為準
   const inv=ocrInvertKwh(res.flow,res.start,res.end,ctx.tiers);
-  if(inv!==null){ res.kwh=inv; res._ver.kwh=true; }
-  else if(kwh!==null) res.kwh=kwh;
+  if(inv!==null && (res._ver.extras || kwh===null || inv===kwh)){ res.kwh=inv; res._ver.kwh=!!(res._ver.extras || inv===kwh); }
+  else if(kwh!==null) res.kwh=kwh;              // 金額沒通過驗算時，反推結果不可信，採用直接讀到的度數
   return res;
 }
 
@@ -1161,7 +1214,7 @@ function ocrMergeResults(list){
   const out={};
   Object.keys(G).forEach(g=>{
     const cands=list.map(r=>({r, n:G[g].filter(f=>r[f]!==undefined).length, ver:!!(r._ver&&r._ver[g])}));
-    let best=cands.filter(c=>c.ver).sort((a,b)=>b.n-a.n)[0] || cands.filter(c=>c.n>0).sort((a,b)=>b.n-a.n)[0];
+    let best=cands.filter(c=>c.ver).sort((a,b)=>b.n-a.n)[0] || (g==='extras'?null:cands.filter(c=>c.n>0).sort((a,b)=>b.n-a.n)[0]);   // 補收／節電未通過總額驗算就不帶入，免得算錯
     if(best) G[g].forEach(f=>{ if(best.r[f]!==undefined) out[f]=best.r[f]; });
   });
   return out;
@@ -1266,23 +1319,31 @@ function ocrProgressText(m, round){
 
 /* ============ 第二階段：裁切欄位、放大、只認數字重新辨識 ============
    整頁辨識對「中文標籤」與「小數」不穩；定位到金額／度數欄位後，單獨裁出來放大再讀，準確度高很多 */
-function ocrCrop(canvas, b, scale){
-  const w = Math.max(1, Math.round(b.x1 - b.x0)), h = Math.max(1, Math.round(b.y1 - b.y0));
-  const c = document.createElement('canvas');
-  c.width = w*scale + 80; c.height = h*scale + 80;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(canvas, Math.round(b.x0), Math.round(b.y0), w, h, 40, 40, w*scale, h*scale);
-  return c;
-}
 async function ocrReadStrips(canvas, regions, onProgress){
   const out = {};
   for(const name of Object.keys(regions)){
-    const data = await ocrRecognize(ocrCrop(canvas, regions[name], 2), '6', onProgress, '0123456789.,/-');
+    const c = ocrCropEnhanced(canvas, regions[name], 1000);
+    const data = await ocrRecognize(c, '6', onProgress, '0123456789.,/-');
     out[name] = data.text || '';
   }
   return out;
+}
+/* 第三輪：把整張圖切成有重疊的小塊，每塊從原圖取、放大後重讀。小字（計費期間那行）整頁讀不到時，切塊後常能讀到 */
+async function ocrTilePass(canvas, onProgress){
+  const W = canvas.width, H = canvas.height, cols = 2, rows = 3, ov = 0.12;
+  const tw = W/cols, th = H/rows, tokens = [];
+  for(let r=0;r<rows;r++) for(let c=0;c<cols;c++){
+    const b = { x0:Math.max(0,c*tw-ov*tw), y0:Math.max(0,r*th-ov*th), x1:Math.min(W,(c+1)*tw+ov*tw), y1:Math.min(H,(r+1)*th+ov*th) };
+    const tile = ocrCropEnhanced(canvas, b, 1500), o = tile._off;
+    const data = await ocrRecognize(tile, '11', onProgress);
+    tokensFromData(data).forEach(t=>{
+      const f = v=> (v - o.pad)/o.s;                       // 小塊座標 → 原圖座標
+      tokens.push({ t:t.t,
+        x0:(o.x + f(t.x0))*o.k, x1:(o.x + f(t.x1))*o.k,
+        y0:(o.y + f(t.y0))*o.k, y1:(o.y + f(t.y1))*o.k });  // → 預處理畫布座標
+    });
+  }
+  return tokens;
 }
 
 /* ============ 各帳單的辨識設定 ============ */
@@ -1304,6 +1365,18 @@ const OCR_JOBS = {
 };
 const ocrTokenSeq = {};
 
+function ocrDumpHtml(dump){
+  const esc = t=> String(t).replace(/[&<>]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  let txt = '';
+  try{
+    dump.forEach(([name, d])=>{
+      txt += '## ' + name + '\n';
+      if(Array.isArray(d)) txt += ocrRows(ocrPrepTokens(d)).map(r=>r.str).join('\n').slice(0,5000) + '\n';
+      else Object.keys(d).forEach(k=>{ txt += '[' + k + ']\n' + String(d[k]).slice(0,1200) + '\n'; });
+    });
+  }catch(e){ txt += String(e); }
+  return '<details><summary>辨識原文（除錯用，可複製後提供給開發者）</summary><textarea readonly onfocus="this.select()">' + esc(txt) + '</textarea></details>';
+}
 function setFieldValue(id, val){
   const el = document.getElementById(id);
   el.value = val;
@@ -1323,28 +1396,50 @@ async function runOcr(key, dataUrl){
     const canvas = await preprocessForOCR(dataUrl);
     const psms = ['3','11'];          // 兩種版面分析模式；先整頁定位，再裁切欄位重讀
     const ctx = { tiers: priceTiers };
-    const tokenSets = [];
-    let allTokens = [], strips = null;
+    const tokenSets = [], stripSets = [], rawDump = [];
+    let allTokens = [], lastPlan = '';
     const progress = (i)=> m=>{
       if(alive()) setOcrStatus(key, ocrProgressText(m,i), 'busy', m.status==='recognizing text' ? (m.progress||0) : undefined);
+    };
+    const parseAll = ()=>{
+      const rs = [];
+      tokenSets.forEach(tk=>{
+        rs.push(job.parse(tk, {}, ctx));
+        stripSets.forEach(st=> rs.push(job.parse(tk, st, ctx)));
+      });
+      return rs;
+    };
+    const verifiedNow = ()=> parseAll().some(r=> job.allVerified(r));
+    const planAndRead = async ()=>{
+      // 以目前累積的 token 規劃欄位；規劃結果與上次不同才重讀
+      const regions = ocrPlanRegions(job.kind, allTokens, canvas.width, canvas.height);
+      const sig = JSON.stringify(regions, (k,v)=> typeof v==='number' ? Math.round(v/25) : v);
+      if(Object.keys(regions).length && sig !== lastPlan){
+        lastPlan = sig;
+        setOcrStatus(key, '精讀金額、度數與日期欄位…', 'busy');
+        const st = await ocrReadStrips(canvas, regions);
+        stripSets.push(st); rawDump.push(['欄位精讀', st]);
+      }
     };
     for(let i=0;i<psms.length;i++){
       if(!alive()) return;
       const data = await ocrRecognize(canvas, psms[i], progress(i));
       const tk = tokensFromData(data);
-      tokenSets.push(tk); allTokens = allTokens.concat(tk);
-      if(!strips){
-        const regions = ocrPlanRegions(job.kind, allTokens, canvas.width, canvas.height);
-        if(Object.keys(regions).length){
-          setOcrStatus(key, '精讀金額與度數欄位…', 'busy');
-          strips = await ocrReadStrips(canvas, regions, m=>{ if(alive()) setOcrStatus(key, '精讀金額與度數欄位…', 'busy'); });
-        }
-      }
+      tokenSets.push(tk); allTokens = allTokens.concat(tk); rawDump.push(['整頁 PSM '+psms[i], tk]);
+      await planAndRead();
       if(!alive()) return;
-      if(job.allVerified(job.parse(tk, strips||{}, ctx))) break;     // 全數通過驗算，不必再跑下一輪
+      if(verifiedNow()) break;                                         // 已通過驗算，不必再跑
     }
     if(!alive()) return;
-    const merged = ocrMergeResults(tokenSets.map(tk=> job.parse(tk, strips||{}, ctx)));
+    if(!verifiedNow()){                                                // 備援：切塊放大重讀
+      setOcrStatus(key, '加強辨識中（切塊放大重讀）…', 'busy');
+      const tk = await ocrTilePass(canvas, m=>{ if(alive()) setOcrStatus(key, '加強辨識中（切塊放大重讀）…', 'busy', m.status==='recognizing text' ? (m.progress||0) : undefined); });
+      tokenSets.push(tk); allTokens = allTokens.concat(tk); rawDump.push(['切塊', tk]);
+      if(!alive()) return;
+      await planAndRead();
+    }
+    if(!alive()) return;
+    const merged = ocrMergeResults(parseAll());
     // 先清空這張帳單負責的欄位，再填入辨識結果
     Object.values(job.fields).forEach(id=>{ const el=document.getElementById(id); el.value=''; el.classList.remove('ocr-filled','ocr-missing','negative'); });
     const filled = [], missing = [];
@@ -1362,6 +1457,8 @@ async function runOcr(key, dataUrl){
     if(filled.length) html += '已自動帶入：' + uniq(filled).join('、') + '（黃底欄位請對照帳單核對，可直接修改）。';
     if(key==='e2_8') html += '補收(退)金額、節電獎勵若帳單有列，請確認是否正確帶入；沒有則留空。';
     if(!filled.length) html = '<strong>未能辨識到任何欄位，請改拍較清晰的照片或手動輸入。</strong>';
+    window.__ocrDump = rawDump;
+    if(missing.length || !filled.length) html += ocrDumpHtml(rawDump);
     setOcrStatus(key, '', missing.length || !filled.length ? 'err' : 'done', undefined, html);
   }catch(err){
     console.error(err);
