@@ -1083,7 +1083,7 @@ function ocrPlanRegions(kind, raw, imgW, imgH, ratio){
     if(rowsPred.length) regions._rows=rowsPred;
     const bw = a ? 2.6*(x1c-a.x1) : 0.8*W, ax = a ? a.x1 : x1c-0.39*bw, ay = a ? a.y0 : first.y0+0.075*bw;
     regions.dates=box(ax-0.40*bw, ay+0.26*bw, ax+0.09*bw, ay+0.62*bw);       // 左欄下方「計費期間／本次抄表日」三行
-    if(a){ const gh=Math.max(a.y1-a.y0,medH); regions.kwh=box(a.x1-0.1*W, a.y0-0.35*gh, a.x1+0.015*W, a.y1+4.4*gh); }   // 只含 40／(kWh)／經常度數／公共分攤戶數 這幾行
+    if(a) regions.kwh=box(a.x1-0.1*W, a.y0-0.6*medH, a.x1+0.02*W, a.y1+8*p);   // 只含 40／(kWh)／經常度數／公共分攤戶數 這幾行
     else {
       // 沒讀到「40」時，改用「Energy Consumption(kWh)」那一行當定位點：它與下面的經常度數、公共分攤戶數靠右對齊在同一條線上
       const hdr=tokens.filter(t=>t.x1<x1c-0.12*W && t.y0>first.y0 && t.y0<first.y0+10*p && /kwh|consump|tion\(/i.test(t.t)).sort((u,v)=>v.x1-u.x1)[0];
@@ -1159,24 +1159,6 @@ function parseElectricBill(raw, strips, ctx){
   const kl=ocrLines(strips.kwh).map(ocrIntOfLine);
   const k40=kl.indexOf(40);
   if(k40>=0){ const n=kl.slice(k40+1).find(n=>n!==null && n>=10); if(n) kwh=n; }
-  // 多次單行讀取投票：精讀（kwhVotes）與欄位讀值各 1 票，位置掃描（kwhSweep）每票 0.5；得分 ≥ 2 才採用，否則留空（淺紅底）
-  // 另外只做「合理範圍」檢查（不推算）：流動電費 ÷ 度數 = 平均單價，必須落在電價表的最低～最高單價之間，否則視為讀錯
-  {
-    let vs=(strips.kwhVotes||[]).filter(v=>v!==40); if(kwh!==null && kwh!==40) vs=vs.concat([kwh]);
-    const sw=(strips.kwhSweep||[]).filter(v=>v!==40);
-    const all=vs.concat(sw);
-    const maxP=Math.max(0,...(ctx.tiers||[]).map(t=>Math.max(t.ns,t.s))), minP=Math.min(...(ctx.tiers||[{ns:1,s:1}]).map(t=>Math.min(t.ns,t.s)));
-    const okRange=v=> v>=10 && (!(res.flow>0) || !maxP || (res.flow/v<=maxP*1.05 && res.flow/v>=minP*0.95));
-    const sc={}, cp={};
-    const bump=(v,w,primary)=>{ sc[v]=(sc[v]||0)+w; if(primary) cp[v]=(cp[v]||0)+1; };
-    vs.forEach(v=>bump(v,1,true)); sw.forEach(v=>bump(v,0.5,false));
-    Object.keys(sc).forEach(a=>{                                   // 「71409」這種多讀了雜訊字元的結果，也算支持「1409」
-      const as=String(a);
-      all.forEach(u=>{ const us=String(u); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) sc[a]+=(vs.includes(u)?1:0.5); });
-    });
-    const best=Object.keys(sc).filter(v=>okRange(+v)).sort((a,b)=>sc[b]-sc[a]||(+b)-(+a))[0];
-    if(best!==undefined && sc[best]>=2 && ((cp[best]||0)>=1 || sc[best]>=4)){ voteBest=+best; voteCount=sc[best]; strong=true; }
-  }
   if(kwh===null){
     const ints=tokens.map(t=>({t,n:ocrIntOf(t)})).filter(x=>x.n!==null && x.t.x0<W*0.45).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
     const i40=ints.findIndex(x=>x.n===40);
@@ -1205,6 +1187,24 @@ function parseElectricBill(raw, strips, ctx){
   let a1=attempt(dec,totals), a2=attempt(tdec,tTotals), ex=(a1&&a1.ver)?a1:(a2&&a2.ver)?a2:(a1||a2);
   if(ex){ if(ex.adj!==undefined) res.adj=ex.adj; if(ex.saving!==undefined) res.saving=ex.saving; res._ver.extras=ex.ver; res.flow=ex.flow; res._flowOk=ex.flowOk; }
 
+  // 多次單行讀取投票：精讀（kwhVotes）與欄位讀值各 1 票，位置掃描（kwhSweep）每票 0.5；得分 ≥ 2 才採用，否則留空（淺紅底）
+  // 另外只做「合理範圍」檢查（不推算）：流動電費 ÷ 度數 = 平均單價，必須落在電價表的最低～最高單價之間，否則視為讀錯
+  {
+    const vs=(strips.kwhVotes||[]).filter(v=>v!==40);                       // 單行裁切讀到的：每票 1.5 分
+    let weak=(strips.kwhStrip||[]).concat(strips.kwhSweep||[]); if(kwh!==null) weak=weak.concat([kwh]); weak=weak.filter(v=>v!==40);   // 整塊／掃描／欄位讀值：每票 0.5 分
+    const sw=weak, all=vs.concat(sw);
+    const maxP=Math.max(0,...(ctx.tiers||[]).map(t=>Math.max(t.ns,t.s))), minP=Math.min(...(ctx.tiers||[{ns:1,s:1}]).map(t=>Math.min(t.ns,t.s)));
+    const okRange=v=> v>=10 && v<=99999 && (!(res.flow>0) || !maxP || (res.flow/v<=maxP*1.05 && res.flow/v>=minP*0.95));
+    const sc={}, cp={};
+    const bump=(v,w,primary)=>{ sc[v]=(sc[v]||0)+w; if(primary) cp[v]=(cp[v]||0)+1; };
+    vs.forEach(v=>bump(v,1.5,true)); sw.forEach(v=>bump(v,0.5,false));
+    Object.keys(sc).forEach(a=>{                                   // 「71409」這種多讀了雜訊字元的結果，也算支持「1409」
+      const as=String(a);
+      all.forEach(u=>{ const us=String(u); if(us.length>as.length && us.length-as.length<=2 && us.endsWith(as)) sc[a]+=(vs.includes(u)?1.5:0.5); });
+    });
+    const best=Object.keys(sc).filter(v=>okRange(+v)).sort((a,b)=>sc[b]-sc[a]||(+b)-(+a))[0];
+    if(best!==undefined && sc[best]>=2 && ((cp[best]||0)>=1 || sc[best]>=4)){ voteBest=+best; voteCount=sc[best]; strong=true; }
+  }
   // 經常度數：只「讀」，不計算。取左欄倒數第二行（公共分攤戶數的上一行）單行精讀的多次投票結果；
   // 讀不到才退回一般欄位讀值。不再用電費反推或計算式去推算／覆蓋。
   if(voteBest!==null){ res.kwh=voteBest; res._kscore=voteCount; res._ver.kwh=voteCount>=2; }
@@ -1381,14 +1381,22 @@ async function ocrReadStrips(canvas, regions, onProgress){
   for(const name of Object.keys(regions)){
     if(name === '_rows') continue;
     const c = ocrCropEnhanced(canvas, regions[name], 1000);
+    if(name === 'kwh' && regions._rows && regions._rows.length) c._gh = regions._rows[0].gh * c._off.s / c._off.k;   // 數字的預期高度（裁切圖像素），切行時當基準
     const data = await ocrRecognize(c, '6', onProgress, '0123456789.,/-');
     out[name] = data.text || '';
     if(name === 'kwh'){
       try{
         let dd = data;                                       // 限定數字的讀法有時整塊讀成空白；改用一般模式取得每個字的位置
         if(!tokensFromData(dd).some(t=>/\d{3}/.test(t.t))) dd = await ocrRecognize(c, '6', onProgress, '');
-        out.kwhVotes = await ocrRefineKwh(canvas, c, dd, onProgress);
-      }catch(e){ out.kwhVotes = []; }
+        out.kwhVotes = await ocrRefineKwh(canvas, c, dd, onProgress); out.kwhStrip = [];
+        // 同一塊用不同放大倍率與黑白版本整塊再讀幾次，把讀到的 3 位數以上純數字各算一票（不必先切行）
+        for(const [target, bin] of [[650,0],[1400,0],[900,1],[1400,1]]){
+          const rc = ocrCropEnhanced(canvas, regions[name], target);
+          if(bin){ const x = rc.getContext('2d',{willReadFrequently:true}), im = x.getImageData(0,0,rc.width,rc.height), p = im.data; for(let i=0;i<p.length;i+=4){ const v = p[i] < 110 ? 0 : 255; p[i]=p[i+1]=p[i+2]=v; } x.putImageData(im,0,0); }
+          const d = await ocrRecognize(rc, '6', onProgress, '0123456789');
+          tokensFromData(d).forEach(t=>{ if(/^\d{3,6}$/.test(t.t) && +t.t!==40) out.kwhStrip.push(+t.t); });
+        }
+      }catch(e){ out.kwhVotes = out.kwhVotes || []; }
     }
   }
   if(regions._rows){                                    // 依預測位置「掃描」經常度數那一行：上下各挪一點，每個位置單行讀取
@@ -1396,7 +1404,7 @@ async function ocrReadStrips(canvas, regions, onProgress){
     try{
       for(const r of regions._rows){
         const pitch = 1.4*r.gh;
-        for(const k of [-1.0, -0.65, -0.3, 0, 0.3]){
+        for(const k of [-1.0, -0.65, -0.3, 0, 0.3, 0.65]){
           const cy = r.cy + k*pitch;
           const box = { x0:r.x1-0.09*canvas.width, x1:r.x1+0.012*canvas.width, y0:cy-0.95*r.gh, y1:cy+0.95*r.gh };
           for(const [target, psm] of [[420,'7'],[640,'8']]){
@@ -1431,33 +1439,46 @@ function ocrInkBands(c){
   }
   if(s>=0) raw.push({y0:s, y1:h-1});
   // 兩行貼太近而連成一塊：高度明顯大於一般行高者，在墨跡最少的那一列切開
-  const hs0 = raw.map(b=>b.y1-b.y0+1).sort((a,b)=>a-b), base = hs0[Math.floor(hs0.length/2)] || 1;
-  for(let i=0;i<raw.length;i++){
-    const b = raw[i], bh = b.y1-b.y0+1;
-    if(bh > 1.6*base){
-      const lo = b.y0 + Math.round(0.3*base), hi = b.y1 - Math.round(0.3*base);
-      let m = lo; for(let y=lo;y<=hi;y++) if(rows[y] < rows[m]) m = y;
-      raw.splice(i, 1, {y0:b.y0, y1:m-1}, {y0:m+1, y1:b.y1}); i--;
-    }
-  }
+  // 兩行貼太近而連成一塊：在「墨跡最少的那一列」遞迴切開，條件是該列的墨跡量不到該塊中位數的 40%，且切出來每段不會太矮
+  const minh = Math.max(8, Math.round(w*0.03));
+  const splitBand = (b, depth)=>{
+    const len = b.y1-b.y0+1;
+    if(len < 2*minh+4 || depth > 4) return [b];
+    const seg = rows.slice(b.y0, b.y1+1), sm = seg.map((_,i)=>{ let s=0,n=0; for(let k=i-2;k<=i+2;k++) if(k>=0&&k<seg.length){ s+=seg[k]; n++; } return s/n; });
+    const pos = seg.filter(v=>v>0).sort((u,v)=>u-v), med = pos.length ? pos[Math.floor(pos.length/2)] : 0;
+    let m = minh; for(let i=minh;i<len-minh;i++) if(sm[i] < sm[m]) m = i;
+    if(sm[m] <= 0.4*med) return splitBand({y0:b.y0, y1:b.y0+m-1}, depth+1).concat(splitBand({y0:b.y0+m+1, y1:b.y1}, depth+1));
+    return [b];
+  };
+  const split = []; raw.forEach(b=>{ splitBand(b,0).forEach(x=>split.push(x)); });
+  raw.length = 0; split.forEach(x=>raw.push(x));
   const maxH = Math.max(0, ...raw.map(b=>b.y1-b.y0+1));
   const bands = raw.filter(b=> (b.y1-b.y0+1) >= 0.45*maxH);
   if(!bands.length) return [];
   const medH = bands.map(b=>b.y1-b.y0+1).sort((a,b)=>a-b)[Math.floor(bands.length/2)];
-  const cluster = [bands[0]];
+  const clusters = [[bands[0]]];
   for(let i=1;i<bands.length;i++){
-    if(bands[i].y0 - bands[i-1].y1 > 2.2*medH) break;               // 大段空白 = 這一群結束
-    cluster.push(bands[i]);
+    if(bands[i].y0 - bands[i-1].y1 > 2.2*medH) clusters.push([]);      // 大段空白 = 換一群
+    clusters[clusters.length-1].push(bands[i]);
   }
-  return cluster;
+  return clusters;
 }
-async function ocrBandVotes(c, onProgress){
-  const votes = [], cl = ocrInkBands(c);
-  if(cl.length < 2) return votes;
-  const b = cl[cl.length-2];                                        // 公共分攤戶數的上一行
+async function ocrBandVotes(c, onProgress, hintY){
+  const votes = [], cls = ocrInkBands(c).filter(x=>x.length>=2);
+  if(!cls.length) return votes;
+  const cl = cls[cls.length-1];                                     // 數字那一群在最下面（上方可能有被切到一半的地址文字）
+  // 一般帳單：…經常度數、公共分攤戶數 → 取倒數第二行；沒有「公共分攤戶數」那行的帳單：經常度數就是最後一行。
+  // 兩行都讀，只留下 3 位數以上的結果（公共分攤戶數只有 1～2 位，(kWh) 那行不是數字）
+  let bs = [cl[cl.length-2], cl[cl.length-1]];
+  if(hintY !== undefined){                                            // 已知經常度數大約在哪個高度：只讀與它重疊／最近的那一行
+    const all = cls.reduce((a,x)=>a.concat(x),[]);
+    const near = all.slice().sort((u,v)=>Math.abs((u.y0+u.y1)/2-hintY)-Math.abs((v.y0+v.y1)/2-hintY))[0];
+    if(near && Math.abs((near.y0+near.y1)/2-hintY) <= 1.2*(c._gh||(near.y1-near.y0+1))) bs = [near];
+  }
+  const T = c._inkT || 90;
+  for(const b of bs){
   const h = b.y1 - b.y0 + 1, pad = Math.round(h*0.4);
   const y0 = Math.max(0, b.y0 - pad), y1 = Math.min(c.height, b.y1 + pad + 1);
-  const T = c._inkT || 90;
   for(const [th, psm, bin] of [[110,'7',0],[160,'7',0],[90,'8',0],[130,'7',1],[190,'7',1],[100,'8',1]]){
     const s = th/h, r = document.createElement('canvas'), W = Math.round((c.width-80)*s), H = Math.round((y1-y0)*s);
     r.width = W + 160; r.height = H + 120;
@@ -1470,23 +1491,28 @@ async function ocrBandVotes(c, onProgress){
       x.putImageData(im,0,0);
     }
     const d = await ocrRecognize(r, psm, onProgress, '0123456789');
-    const m = /(\d{2,6})/.exec(String(d.text||'').replace(/\s+/g,''));
-    if(m && +m[1] >= 10) votes.push(+m[1]);
+    const m = /(\d{3,6})/.exec(String(d.text||'').replace(/\s+/g,''));
+    if(m) votes.push(+m[1]);
+  }
   }
   return votes;
 }
 /* 經常度數在左欄「底度 40」之後（左欄數字由上而下：40、經常度數、公共分攤戶數，所以是倒數第二行）。
    找到那一行後，單獨裁成單行、用不同放大倍率與模式各讀幾次，多次投票，避免單次讀錯數字 */
 async function ocrRefineKwh(canvas, c, data, onProgress){
-  const o = c._off, votes = await ocrBandVotes(c, onProgress);
+  const o = c._off;
   const toks = tokensFromData(data).map(t=>({ n:(/^[^\d]?(\d{1,6})[^\d]?$/.exec(t.t)||[])[1], t }))
     .filter(x=>x.n!==undefined).sort((a,b)=>(a.t.y0+a.t.y1)-(b.t.y0+b.t.y1));
+  const hs = toks.filter(x=>x.n.length>=2).map(x=>x.t.y1-x.t.y0).sort((u,v)=>u-v);
+  if(hs.length) c._gh = c._gh ? Math.min(c._gh, hs[0]*1.0 > 6 ? hs[Math.floor(hs.length/2)] : c._gh) : hs[Math.floor(hs.length/2)];              // 用這一塊裡數字實際的高度當切行基準（比由整頁推估的準）
   let pick = null;
   const i40 = toks.findIndex(x=>+x.n===40);
-  if(i40 >= 0 && toks[i40+1]) pick = toks[i40+1];
-  else if(toks.length >= 2) pick = toks[toks.length-2];          // 倒數第二行
+  if(i40 >= 0 && toks[i40+1] && toks[i40+1].n.length>=3) pick = toks[i40+1];
+  else { const big = toks.filter(x=>x.n.length>=3 && +x.n!==40); if(big.length) pick = big[big.length-1]; }
+  const votes = await ocrBandVotes(c, onProgress, pick ? (pick.t.y0+pick.t.y1)/2 : undefined);
+  window.__ocrDbg = (window.__ocrDbg||[]).concat([{gh:c._gh, hint:pick?(pick.t.y0+pick.t.y1)/2:null, size:[c.width,c.height], toks:toks.map(x=>x.n+'@'+Math.round(x.t.y0)+'-'+Math.round(x.t.y1)), bands:JSON.stringify(ocrInkBands(c).map(x=>x.map(b=>b.y0+'-'+b.y1))), votes:votes.slice()}]);
   if(!pick) return votes;
-  const first = +pick.n; if(first >= 10) votes.push(first);
+  const first = +pick.n; if(first >= 100) votes.push(first);
   const t = pick.t, h = t.y1 - t.y0, w = t.x1 - t.x0;
   const cv = (x,y)=> ({ x:(o.x + (x - o.pad)/o.s)*o.k, y:(o.y + (y - o.pad)/o.s)*o.k });
   const a = cv(t.x0 - 0.5*h - w*0.15, t.y0 - 0.35*h), b = cv(t.x1 + 0.5*h + w*0.15, t.y1 + 0.35*h);
@@ -1494,8 +1520,8 @@ async function ocrRefineKwh(canvas, c, data, onProgress){
   for(const [target, psm, ms] of [[420,'7',6],[700,'7',8],[560,'8',7]]){
     const rc = ocrCropEnhanced(canvas, box, target, ms);
     const d = await ocrRecognize(rc, psm, onProgress, '0123456789');
-    const m = /(\d{2,6})/.exec(String(d.text||'').replace(/\s+/g,''));
-    if(m && +m[1] >= 10) votes.push(+m[1]);
+    const m = /(\d{3,6})/.exec(String(d.text||'').replace(/\s+/g,''));
+    if(m) votes.push(+m[1]);
   }
   return votes;
 }
